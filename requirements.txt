@@ -17,3 +17,4 @@ uvicorn==0.54.0
 langgraph
 python-dotenv
 requests
+streamlit

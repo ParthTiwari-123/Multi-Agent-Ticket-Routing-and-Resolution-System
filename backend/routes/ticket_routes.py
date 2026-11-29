@@ -57,9 +57,9 @@
 #         for ticket in tickets
 #     ]
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ConfigDict
 
 from backend.database.db import SessionLocal
 from backend.database.models import Ticket
@@ -69,8 +69,13 @@ router = APIRouter()
 
 
 class TicketRequest(BaseModel):
-    customer_id: int
-    message: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    customer_id: int = Field(gt=0)
+    message: str = Field(min_length=5, max_length=2000)
+
+class TicketStatusUpdate(BaseModel):
+    status: str
 
 
 def get_db():
@@ -140,33 +145,194 @@ def create_ticket(ticket: TicketRequest, db: Session = Depends(get_db)):
 
         db.rollback()
 
-        new_ticket.status = "FAILED"
-        db.commit()
+        failed_ticket = db.query(Ticket).filter(
+            Ticket.id == new_ticket.id
+        ).first()
+
+        if failed_ticket:
+            failed_ticket.status = "FAILED"
+            db.commit()
 
         raise HTTPException(
             status_code=500,
-            detail=f"Ticket processing failed: {str(e)}"
+            detail="Ticket processing failed. Please try again later."
         )
 
 
+
+
 @router.get("/tickets")
-def get_tickets(db: Session = Depends(get_db)):
+def get_tickets(
+    priority: str = None,
+    category: str = None,
+    status: str = None,
+    assigned_department: str = None,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
 
-    tickets = db.query(Ticket).all()
+    query = db.query(Ticket)
 
-    return [
-        {
-            "ticket_id": ticket.id,
-            "customer_id": ticket.customer_id,
-            "message": ticket.message,
-            "category": ticket.category,
-            "priority": ticket.priority,
-            "assigned_department": ticket.assigned_department,
-            "resolution": ticket.resolution,
-            "is_valid": ticket.is_valid,
-            "validation_feedback": ticket.validation_feedback,
-            "status": ticket.status,
-            "retry_count": ticket.retry_count
-        }
-        for ticket in tickets
-    ]
+    if priority:
+        query = query.filter(
+            Ticket.priority == priority.upper()
+        )
+
+    if category:
+        query = query.filter(
+            Ticket.category == category.upper()
+        )
+
+    if status:
+        query = query.filter(
+            Ticket.status == status.upper()
+        )
+
+    if assigned_department:
+        query = query.filter(
+            Ticket.assigned_department == assigned_department.upper()
+        )
+
+    
+    # Count matching tickets before pagination
+    total = query.count()
+
+    # Fetch the requested page
+    tickets = query.order_by(
+        Ticket.id.desc()
+    ).offset(skip).limit(limit).all()
+
+    # Calculate pagination metadata
+    has_next = skip + len(tickets) < total
+    page = (skip // limit) + 1
+
+    return {
+        "total": total,
+        "page": page,
+        "skip": skip,
+        "limit": limit,
+        "has_next": has_next,
+        "tickets": [
+            {
+                "ticket_id": ticket.id,
+                "customer_id": ticket.customer_id,
+                "message": ticket.message,
+                "category": ticket.category,
+                "priority": ticket.priority,
+                "assigned_department": ticket.assigned_department,
+                "resolution": ticket.resolution,
+                "is_valid": ticket.is_valid,
+                "validation_feedback": ticket.validation_feedback,
+                "status": ticket.status,
+                "retry_count": ticket.retry_count
+            }
+            for ticket in tickets
+        ]
+    }
+
+@router.get("/tickets/{ticket_id}")
+def get_ticket_by_id(
+    ticket_id: int,
+    db: Session = Depends(get_db)
+):
+
+    ticket = db.query(Ticket).filter(
+        Ticket.id == ticket_id
+    ).first()
+
+    if not ticket:
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    return {
+        "ticket_id": ticket.id,
+        "customer_id": ticket.customer_id,
+        "message": ticket.message,
+        "category": ticket.category,
+        "priority": ticket.priority,
+        "assigned_department": ticket.assigned_department,
+        "resolution": ticket.resolution,
+        "is_valid": ticket.is_valid,
+        "validation_feedback": ticket.validation_feedback,
+        "status": ticket.status,
+        "retry_count": ticket.retry_count
+    }
+
+@router.patch("/tickets/{ticket_id}/status")
+def update_ticket_status(
+    ticket_id: int,
+    update: TicketStatusUpdate,
+    db: Session = Depends(get_db)
+):
+
+    ticket = db.query(Ticket).filter(
+        Ticket.id == ticket_id
+    ).first()
+
+    if not ticket:
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    status_transitions = {
+        "OPEN": {"PROCESSING", "CLOSED"},
+        "PROCESSING": {"APPROVED", "REJECTED", "FAILED"},
+        "APPROVED": {"CLOSED"},
+        "REJECTED": {"CLOSED"},
+        "FAILED": {"CLOSED"},
+        "CLOSED": set()
+    }
+
+    new_status = update.status.upper().strip()
+
+    if new_status not in status_transitions:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ticket status"
+        )
+
+    if new_status not in status_transitions[ticket.status]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot change ticket status from {ticket.status} to {new_status}"
+        )
+
+    ticket.status = new_status
+
+    db.commit()
+    db.refresh(ticket)
+
+    return {
+        "message": "Ticket status updated successfully",
+        "ticket_id": ticket.id,
+        "status": ticket.status
+    }
+
+@router.delete("/tickets/{ticket_id}")
+def delete_ticket(
+    ticket_id: int,
+    db: Session = Depends(get_db)
+):
+
+    ticket = db.query(Ticket).filter(
+        Ticket.id == ticket_id
+    ).first()
+
+    if not ticket:
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    db.delete(ticket)
+    db.commit()
+
+    return {
+        "message": "Ticket deleted successfully",
+        "ticket_id": ticket_id
+    }
+
